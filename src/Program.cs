@@ -2,8 +2,11 @@
 // Licensed under the GNU GENERAL PUBLIC LICENSE Version 3, 29 June 2007 license. See LICENSE file in the project root for full license information.
 using System;
 using System.Collections.Generic;
-using NATS.Client;
+using NATS.Client.Core;
+using NATS.Net;
 using System.Text;
+using System.Threading;
+using System.Threading.Tasks;
 using NLog;
 using NLog.Config;
 using openrmf_msg_system.Models;
@@ -18,7 +21,7 @@ namespace openrmf_msg_system
 {
     class Program
     {
-        static void Main(string[] args)
+        static async Task Main(string[] args)
         {
             // Configure MongoDB GUID serialization for legacy compatibility
             BsonSerializer.RegisterSerializer(new GuidSerializer(GuidRepresentation.CSharpLegacy));
@@ -55,51 +58,18 @@ namespace openrmf_msg_system
             }
             LogManager.ReconfigExistingLoggers();
             
-            // Create a new connection factory to create a connection.
-            ConnectionFactory cf = new ConnectionFactory();
-            // add the options for the server, reconnecting, and the handler events
-            Options opts = ConnectionFactory.GetDefaultOptions();
-            opts.MaxReconnect = -1;
-            opts.ReconnectWait = 2000;
-            opts.Name = "openrmf-msg-system";
-            opts.Url = Environment.GetEnvironmentVariable("NATSSERVERURL");
-            opts.AsyncErrorEventHandler += (sender, events) =>
-            {
-                logger.Info("NATS client error. Server: {0}. Message: {1}. Subject: {2}", events.Conn.ConnectedUrl, events.Error, events.Subscription.Subject);
-            };
-
-            opts.ServerDiscoveredEventHandler += (sender, events) =>
-            {
-                logger.Info("A new server has joined the cluster: {0}", events.Conn.DiscoveredServers);
-            };
-
-            opts.ClosedEventHandler += (sender, events) =>
-            {
-                logger.Info("Connection Closed: {0}", events.Conn.ConnectedUrl);
-            };
-
-            opts.ReconnectedEventHandler += (sender, events) =>
-            {
-                logger.Info("Connection Reconnected: {0}", events.Conn.ConnectedUrl);
-            };
-
-            opts.DisconnectedEventHandler += (sender, events) =>
-            {
-                logger.Info("Connection Disconnected: {0}", events.Conn.ConnectedUrl);
-            };
-            
-            // Creates a live connection to the NATS Server with the above options
-            IConnection c = cf.CreateConnection(opts);
+            await using NatsClient c = RecordGenerator.GetNATSClient();
+            await c.ConnectAsync();
 
             // update all artifact records w/ the new title of the system
             // we save the title here for quicker data display when pulling a checklist record and metadata
             // openrmf.system.update.{systemGroupId} -- update the title in the body for the Artifacts (used for quicker reading)
-            EventHandler<MsgHandlerEventArgs> updateSystemChecklistTitles = (sender, natsargs) =>
+            Func<NatsMsg<byte[]>, Task> updateSystemChecklistTitles = async message =>
             {
                 try {
                     // print the message
-                    logger.Info("NATS Msg Checklists: {0}", natsargs.Message.Subject);
-                    logger.Info("NATS Msg system data: {0}",Encoding.UTF8.GetString(natsargs.Message.Data));
+                    logger.Info("NATS Msg Checklists: {0}", message.Subject);
+                    logger.Info("NATS Msg system data: {0}",GetMessageData(message));
                     
                     SystemGroup sg;
                     // setup the MondoDB connection
@@ -112,46 +82,46 @@ namespace openrmf_msg_system
                     SystemGroupRepository _systemGroupRepo = new SystemGroupRepository(s);
                     // setup the database repo for the Artifacts to cycle through
                     ArtifactRepository _artifactRepo = new ArtifactRepository(s);
-                    string systemGroupId = natsargs.Message.Subject.Replace("openrmf.system.update.","");
-                    string systemTitle = Encoding.UTF8.GetString(natsargs.Message.Data);
+                    string systemGroupId = message.Subject.Replace("openrmf.system.update.","");
+                    string systemTitle = GetMessageData(message);
                     bool artifactUpdate;
                     if (!string.IsNullOrEmpty(systemGroupId) && !string.IsNullOrEmpty(systemTitle)) {
-                        sg = _systemGroupRepo.GetSystemGroup(systemGroupId).Result;
+                        sg = await _systemGroupRepo.GetSystemGroup(systemGroupId);
                         if (sg != null) {
                             IEnumerable<Artifact> arts;
-                            arts = _artifactRepo.GetSystemArtifacts(systemGroupId).Result;
+                            arts = await _artifactRepo.GetSystemArtifacts(systemGroupId);
                             foreach (Artifact a in arts) {
                                 // pull each record, update the systemTitle, save the artifact
                                 a.systemTitle = systemTitle;
-                                artifactUpdate = _artifactRepo.UpdateArtifact(a.InternalId.ToString(),a).Result;
+                                artifactUpdate = await _artifactRepo.UpdateArtifact(a.InternalId.ToString(),a);
                                 if (!artifactUpdate) {
                                     logger.Warn("Warning: did not update the system title in Artifacts {0}: {1}", a.InternalId.ToString(), systemTitle);        
                                 }
                             }
                         } 
                         else {
-                            logger.Warn("Warning: Invalid System Group ID when updating the system title in artifacts {0}", natsargs.Message.Subject);
+                            logger.Warn("Warning: Invalid System Group ID when updating the system title in artifacts {0}", message.Subject);
                         }
                     }
                     else {
-                        logger.Warn("Warning: No System Group ID or Title when updating the system title in system {0} title {1}", natsargs.Message.Subject, Encoding.UTF8.GetString(natsargs.Message.Data));
+                        logger.Warn("Warning: No System Group ID or Title when updating the system title in system {0} title {1}", message.Subject, GetMessageData(message));
                     }
                 }
                 catch (Exception ex) {
                     // log it here
-                    logger.Error(ex, "Error retrieving system group record for system group id {0}", natsargs.Message.Subject);
+                    logger.Error(ex, "Error retrieving system group record for system group id {0}", message.Subject);
                 }
             };
 
             // update the # of checklists up or down based on the add or delete
             // openrmf.system.count.add -- increment the # of checklists in a system
             // openrmf.system.count.delete -- decrement the # of checklists in a system
-            EventHandler<MsgHandlerEventArgs> updateSystemChecklistCount = (sender, natsargs) =>
+            Func<NatsMsg<byte[]>, Task> updateSystemChecklistCount = async message =>
             {
                 try {
                     // print the message
-                    logger.Info("NATS Msg Checklists: {0}", natsargs.Message.Subject);
-                    logger.Info("NATS Msg system data: {0}",Encoding.UTF8.GetString(natsargs.Message.Data));
+                    logger.Info("NATS Msg Checklists: {0}", message.Subject);
+                    logger.Info("NATS Msg system data: {0}",GetMessageData(message));
                     
                     SystemGroup sg;
                     // setup the MondoDB connection
@@ -162,33 +132,33 @@ namespace openrmf_msg_system
                     }
                     // setup the database repo
                     SystemGroupRepository _systemGroupRepo = new SystemGroupRepository(s);
-                    sg = _systemGroupRepo.GetSystemGroup(Encoding.UTF8.GetString(natsargs.Message.Data)).Result;
+                    sg = await _systemGroupRepo.GetSystemGroup(GetMessageData(message));
 
                     if (sg != null) {
-                        if (natsargs.Message.Subject.EndsWith(".add")) {
-                            var result = _systemGroupRepo.IncreaseSystemGroupCount(sg.InternalId.ToString());
+                        if (message.Subject.EndsWith(".add")) {
+                            var result = await _systemGroupRepo.IncreaseSystemGroupCount(sg.InternalId.ToString());
                         }
-                        else if (natsargs.Message.Subject.EndsWith(".delete")) {
-                            var myresult = _systemGroupRepo.DecreaseSystemGroupCount(sg.InternalId.ToString());
+                        else if (message.Subject.EndsWith(".delete")) {
+                            var myresult = await _systemGroupRepo.DecreaseSystemGroupCount(sg.InternalId.ToString());
                         }
                     } 
                     else {
-                        logger.Warn("Warning: bad System Group ID when updating the checklist count {0}", Encoding.UTF8.GetString(natsargs.Message.Data));
+                        logger.Warn("Warning: bad System Group ID when updating the checklist count {0}", GetMessageData(message));
                     }
                 }
                 catch (Exception ex) {
                     // log it here
-                    logger.Error(ex, "Error retrieving system group record for system group id {0}", Encoding.UTF8.GetString(natsargs.Message.Data));
+                    logger.Error(ex, "Error retrieving system group record for system group id {0}", GetMessageData(message));
                 }
             };
             
             // update the date for the last system compliance ran
-            EventHandler<MsgHandlerEventArgs> updateSystemComplianceDate = (sender, natsargs) =>
+            Func<NatsMsg<byte[]>, Task> updateSystemComplianceDate = async message =>
             {
                 try {
                     // print the message
-                    logger.Info("NATS Msg Checklists: {0}", natsargs.Message.Subject);
-                    logger.Info("NATS Msg system data: {0}",Encoding.UTF8.GetString(natsargs.Message.Data));
+                    logger.Info("NATS Msg Checklists: {0}", message.Subject);
+                    logger.Info("NATS Msg system data: {0}",GetMessageData(message));
                     
                     SystemGroup sg;
                     // setup the MondoDB connection
@@ -199,29 +169,29 @@ namespace openrmf_msg_system
                     }
                     // setup the database repo
                     SystemGroupRepository _systemGroupRepo = new SystemGroupRepository(s);
-                    sg = _systemGroupRepo.GetSystemGroup(Encoding.UTF8.GetString(natsargs.Message.Data)).Result;
+                    sg = await _systemGroupRepo.GetSystemGroup(GetMessageData(message));
                     if (sg != null) {
                         sg.lastComplianceCheck = DateTime.Now;
                         // update the date and get back to work!
-                        var result = _systemGroupRepo.UpdateSystemGroup(Encoding.UTF8.GetString(natsargs.Message.Data),sg);
+                        var result = await _systemGroupRepo.UpdateSystemGroup(GetMessageData(message),sg);
                     } 
                     else {
-                        logger.Warn("Warning: bad System Group ID when updating the system group for Compliance Generation date {0}", Encoding.UTF8.GetString(natsargs.Message.Data));
+                        logger.Warn("Warning: bad System Group ID when updating the system group for Compliance Generation date {0}", GetMessageData(message));
                     }
                 }
                 catch (Exception ex) {
                     // log it here
-                    logger.Error(ex, "Error updating the system group record for the Compliance Generation date {0}", Encoding.UTF8.GetString(natsargs.Message.Data));
+                    logger.Error(ex, "Error updating the system group record for the Compliance Generation date {0}", GetMessageData(message));
                 }
             };
             // openrmf.system.compliance 
 
-            EventHandler<MsgHandlerEventArgs> getSystemGroupRecord = (sender, natsargs) =>
+            Func<NatsMsg<byte[]>, Task> getSystemGroupRecord = async message =>
             {
                 try {
                     // print the message
-                    logger.Info("NATS Msg Checklists: {0}", natsargs.Message.Subject);
-                    logger.Info("NATS Msg system data: {0}",Encoding.UTF8.GetString(natsargs.Message.Data));
+                    logger.Info("NATS Msg Checklists: {0}", message.Subject);
+                    logger.Info("NATS Msg system data: {0}",GetMessageData(message));
                     
                     SystemGroup sg;
                     // setup the MondoDB connection
@@ -232,35 +202,35 @@ namespace openrmf_msg_system
                     }
                     // setup the database repo
                     SystemGroupRepository _systemGroupRepo = new SystemGroupRepository(s);
-                    sg = _systemGroupRepo.GetSystemGroup(Encoding.UTF8.GetString(natsargs.Message.Data)).Result;
+                    sg = await _systemGroupRepo.GetSystemGroup(GetMessageData(message));
                     if (sg != null) {
                         sg.rawNessusFile = "";
                         string msg = JsonConvert.SerializeObject(sg);
                         // publish back out on the reply line to the calling publisher
                         logger.Info("Sending back compressed System Group Record");
-                        c.Publish(natsargs.Message.Reply, Encoding.UTF8.GetBytes(Compression.CompressString(msg)));
-                        c.Flush(); // flush the line
+                        await c.PublishAsync(message.ReplyTo, Encoding.UTF8.GetBytes(Compression.CompressString(msg)));
+                        await c.PingAsync(); // flush the line
                     } 
                     else {
-                        logger.Warn("Warning: bad System Group ID when requesting a System Group record {0}", Encoding.UTF8.GetString(natsargs.Message.Data));
-                        c.Publish(natsargs.Message.Reply, Encoding.UTF8.GetBytes(Compression.CompressString(JsonConvert.SerializeObject(new SystemGroup()))));
-                        c.Flush(); // flush the line
+                        logger.Warn("Warning: bad System Group ID when requesting a System Group record {0}", GetMessageData(message));
+                        await c.PublishAsync(message.ReplyTo, Encoding.UTF8.GetBytes(Compression.CompressString(JsonConvert.SerializeObject(new SystemGroup()))));
+                        await c.PingAsync(); // flush the line
                     }
                 }
                 catch (Exception ex) {
                     // log it here
-                    logger.Error(ex, "Error updating the system group record for the Compliance Generation date {0}", Encoding.UTF8.GetString(natsargs.Message.Data));
+                    logger.Error(ex, "Error updating the system group record for the Compliance Generation date {0}", GetMessageData(message));
                 }
             };
 
 
             // send back a checklist based on an individual ID
-            EventHandler<MsgHandlerEventArgs> readChecklist = (sender, natsargs) =>
+            Func<NatsMsg<byte[]>, Task> readChecklist = async message =>
             {
                 try {
                     // print the message
-                    logger.Info("New NATS subject: {0}", natsargs.Message.Subject);
-                    logger.Info("New NATS data: {0}",Encoding.UTF8.GetString(natsargs.Message.Data));
+                    logger.Info("New NATS subject: {0}", message.Subject);
+                    logger.Info("New NATS data: {0}",GetMessageData(message));
                     
                     Artifact art = new Artifact();
                     // setup the MongoDB connection
@@ -271,29 +241,29 @@ namespace openrmf_msg_system
                     }
                     // setup the MongoDB repo connection
                     ArtifactRepository _artifactRepo = new ArtifactRepository(s);
-                    art = _artifactRepo.GetArtifact(Encoding.UTF8.GetString(natsargs.Message.Data)).Result;
+                    art = await _artifactRepo.GetArtifact(GetMessageData(message));
                     // when you serialize the \\ slash JSON chokes, so replace and regular \\ with 4 \\\\
                     art.rawChecklist = art.rawChecklist.Replace("\\","\\\\");
                     // now serialize the class into a string to compress and send
                     string msg = JsonConvert.SerializeObject(art);
                     // publish back out on the reply line to the calling publisher
                     logger.Info("Sending back compressed Checklist Data");
-                    c.Publish(natsargs.Message.Reply, Encoding.UTF8.GetBytes(Compression.CompressString(msg)));
-                    c.Flush(); // flush the line
+                    await c.PublishAsync(message.ReplyTo, Encoding.UTF8.GetBytes(Compression.CompressString(msg)));
+                    await c.PingAsync(); // flush the line
                 }
                 catch (Exception ex) {
                     // log it here
-                    logger.Error(ex, "Error retrieving checklist record for artifactId {0}", Encoding.UTF8.GetString(natsargs.Message.Data));
+                    logger.Error(ex, "Error retrieving checklist record for artifactId {0}", GetMessageData(message));
                 }
             };
 
             // send back a checklist listing based on the system ID
-            EventHandler<MsgHandlerEventArgs> readSystemChecklists = (sender, natsargs) =>
+            Func<NatsMsg<byte[]>, Task> readSystemChecklists = async message =>
             {
                 try {
                     // print the message
-                    logger.Info("NATS Msg Checklists: {0}", natsargs.Message.Subject);
-                    logger.Info("NATS Msg system data: {0}",Encoding.UTF8.GetString(natsargs.Message.Data));
+                    logger.Info("NATS Msg Checklists: {0}", message.Subject);
+                    logger.Info("NATS Msg system data: {0}",GetMessageData(message));
                     
                     IEnumerable<Artifact> arts;
                     // setup the MondoDB connection
@@ -304,7 +274,7 @@ namespace openrmf_msg_system
                     }
                     // setup the database repo
                     ArtifactRepository _artifactRepo = new ArtifactRepository(s);
-                    arts = _artifactRepo.GetSystemArtifacts(Encoding.UTF8.GetString(natsargs.Message.Data)).Result;
+                    arts = await _artifactRepo.GetSystemArtifacts(GetMessageData(message));
                     // remove the rawChecklist as we do not need all that data, just the main metadata for listing
                     foreach(Artifact a in arts) {
                         a.rawChecklist = "";
@@ -313,31 +283,62 @@ namespace openrmf_msg_system
                     string msg = JsonConvert.SerializeObject(arts);
                     // publish back out on the reply line to the calling publisher
                     logger.Info("Sending back compressed Checklist Data");
-                    c.Publish(natsargs.Message.Reply, Encoding.UTF8.GetBytes(Compression.CompressString(msg)));
-                    c.Flush(); // flush the line
+                    await c.PublishAsync(message.ReplyTo, Encoding.UTF8.GetBytes(Compression.CompressString(msg)));
+                    await c.PingAsync(); // flush the line
                 }
                 catch (Exception ex) {
                     // log it here
-                    logger.Error(ex, "Error retrieving checklist record for artifactId {0}", Encoding.UTF8.GetString(natsargs.Message.Data));
+                    logger.Error(ex, "Error retrieving checklist record for artifactId {0}", GetMessageData(message));
                 }
             };
             
-            logger.Info("setting up the OpenRMF System Update on Title subscription");
-            IAsyncSubscription asyncSystemChecklistTitle = c.SubscribeAsync("openrmf.system.update.>", updateSystemChecklistTitles);
-            logger.Info("setting up the OpenRMF System # checklists subscription");
-            IAsyncSubscription asyncSystemChecklistCount = c.SubscribeAsync("openrmf.system.count.>", updateSystemChecklistCount);
-            logger.Info("setting up the OpenRMF System Compliance generation date");
-            IAsyncSubscription asyncSystemComplianceDate = c.SubscribeAsync("openrmf.system.compliance", updateSystemComplianceDate);
-            logger.Info("setting up the OpenRMF System subscription");
-            IAsyncSubscription asyncSystemGroupRecord = c.SubscribeAsync("openrmf.system", getSystemGroupRecord);
-
-            // moved from the msg checklist in v1.8
-
-            logger.Info("setting up the openRMF checklist subscription");
-            IAsyncSubscription asyncNew = c.SubscribeAsync("openrmf.checklist.read", readChecklist);
-            logger.Info("setting up the openRMF system checklist listing subscription");
-            IAsyncSubscription asyncNewSystemChecklists = c.SubscribeAsync("openrmf.system.checklists.read", readSystemChecklists);
+            using var shutdown = new CancellationTokenSource();
+            ConsoleCancelEventHandler cancelHandler = (sender, eventArgs) =>
+            {
+                eventArgs.Cancel = true;
+                shutdown.Cancel();
+            };
+            Console.CancelKeyPress += cancelHandler;
+            try
+            {
+                Task[] subscriptions = {
+                    SubscribeAsync(c, "openrmf.system.update.>", updateSystemChecklistTitles, shutdown.Token),
+                    SubscribeAsync(c, "openrmf.system.count.>", updateSystemChecklistCount, shutdown.Token),
+                    SubscribeAsync(c, "openrmf.system.compliance", updateSystemComplianceDate, shutdown.Token),
+                    SubscribeAsync(c, "openrmf.system", getSystemGroupRecord, shutdown.Token),
+                    SubscribeAsync(c, "openrmf.checklist.read", readChecklist, shutdown.Token),
+                    SubscribeAsync(c, "openrmf.system.checklists.read", readSystemChecklists, shutdown.Token)
+                };
+                await Task.WhenAny(subscriptions);
+                shutdown.Cancel();
+                await Task.WhenAll(subscriptions);
+            }
+            catch (OperationCanceledException) when (shutdown.IsCancellationRequested)
+            {
+            }
+            finally
+            {
+                Console.CancelKeyPress -= cancelHandler;
+            }
         }
+
+        private static async Task SubscribeAsync(INatsClient client, string subject, Func<NatsMsg<byte[]>, Task> handler, CancellationToken cancellationToken)
+        {
+            LogManager.GetLogger("openrmf_msg_system").Info("Setting up NATS subscription: {0}", subject);
+            await foreach (var message in client.SubscribeAsync<byte[]>(subject, cancellationToken: cancellationToken))
+            {
+                await handler(message);
+            }
+
+            if (!cancellationToken.IsCancellationRequested)
+                throw new InvalidOperationException($"NATS subscription ended unexpectedly: {subject}");
+        }
+
+        private static string GetMessageData(NatsMsg<byte[]> message)
+        {
+            return Encoding.UTF8.GetString(message.Data ?? Array.Empty<byte>());
+        }
+
         private static ObjectId GetInternalId(string id)
         {
             ObjectId internalId;
