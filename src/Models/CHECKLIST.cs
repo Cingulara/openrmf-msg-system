@@ -33,6 +33,7 @@ namespace openrmf_msg_system.Models
 		public string HOST_IP { get; set; }
 		public string HOST_MAC { get; set; }
 		public string HOST_FQDN { get; set; }
+        public string TARGET_COMMENT { get; set;}
 		public string TECH_AREA { get; set; }
 		public string TARGET_KEY { get; set; }
 		public string WEB_OR_DATABASE { get; set; }
