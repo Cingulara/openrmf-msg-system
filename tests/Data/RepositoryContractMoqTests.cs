@@ -71,15 +71,10 @@ public class RepositoryContractMoqTests
         passMock
             .Setup(repo => repo.IncreaseSystemGroupCount("sys-1"))
             .ReturnsAsync(true);
-        passMock
-            .Setup(repo => repo.DecreaseSystemGroupCount("sys-1"))
-            .ReturnsAsync(true);
 
         var increased = await passMock.Object.IncreaseSystemGroupCount("sys-1");
-        var decreased = await passMock.Object.DecreaseSystemGroupCount("sys-1");
 
         Assert.True(increased);
-        Assert.True(decreased);
 
         var failMock = new Mock<ISystemGroupRepository>(MockBehavior.Strict);
         failMock

@@ -5,6 +5,7 @@ using NATS.Net;
 using NATS.Client.Core;
 using System.Threading.Tasks;
 using System.Threading;
+using MongoDB.Bson;
  
 namespace openrmf_msg_system.Classes
 {
@@ -92,6 +93,16 @@ namespace openrmf_msg_system.Classes
                 return valuePairs[key];
             else 
                 return defaultValue;
+        }
+
+
+        public static ObjectId GetInternalId(string id)
+        {
+            ObjectId internalId;
+            if (!ObjectId.TryParse(id, out internalId))
+                internalId = ObjectId.Empty;
+
+            return internalId;
         }
         #endregion
     }

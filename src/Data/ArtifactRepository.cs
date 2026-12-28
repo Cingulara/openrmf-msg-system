@@ -5,7 +5,7 @@ using System.Collections.Generic;
 using System;
 using System.Threading.Tasks;
 using MongoDB.Driver;
-using MongoDB.Bson;
+using openrmf_msg_system.Classes;
 using System.Linq;
 
 namespace openrmf_msg_system.Data
@@ -19,20 +19,11 @@ namespace openrmf_msg_system.Data
             _context = new ArtifactContext(settings);
         }
 
-        private ObjectId GetInternalId(string id)
-        {
-            ObjectId internalId;
-            if (!ObjectId.TryParse(id, out internalId))
-                internalId = ObjectId.Empty;
-
-            return internalId;
-        }
-
         // query after Id or InternalId (BSonId value)
         //
         public async Task<Artifact> GetArtifact(string id)
         {
-            return await _context.Artifacts.Find(artifact => artifact.InternalId == GetInternalId(id)).FirstOrDefaultAsync();
+            return await _context.Artifacts.Find(artifact => artifact.InternalId == RecordGenerator.GetInternalId(id)).FirstOrDefaultAsync();
         }
 
         public async Task<IEnumerable<Artifact>> GetSystemArtifacts(string systemGroupId)
@@ -43,10 +34,16 @@ namespace openrmf_msg_system.Data
 
         public async Task<bool> UpdateArtifact(string id, Artifact body)
         {
-            var filter = Builders<Artifact>.Filter.Eq(s => s.InternalId, GetInternalId(id));
-            body.InternalId = GetInternalId(id);
+            var filter = Builders<Artifact>.Filter.Eq(s => s.InternalId, RecordGenerator.GetInternalId(id));
+            body.InternalId = RecordGenerator.GetInternalId(id);
             var actionResult = await _context.Artifacts.ReplaceOneAsync(filter, body);
             return actionResult.IsAcknowledged && actionResult.ModifiedCount > 0;
+        }
+
+        public async Task<long> CountArtifacts(string system)
+        {
+            var filter = Builders<Artifact>.Filter.Eq(s => s.systemGroupId, system);
+            return await _context.Artifacts.CountDocumentsAsync(filter);
         }
     }
 }

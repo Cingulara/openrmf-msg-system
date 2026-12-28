@@ -106,6 +106,10 @@ namespace openrmf_msg_system
                     else {
                         logger.Warn("Warning: No System Group ID or Title when updating the system title in system {0} title {1}", message.Subject, GetMessageData(message));
                     }
+                    _systemGroupRepo = null; // clean up the system group repository instance
+                    _artifactRepo = null; // clean up the artifact repository instance
+                    sg = null;
+                    s = null;
                 }
                 catch (Exception ex) {
                     // log it here
@@ -115,7 +119,7 @@ namespace openrmf_msg_system
 
             // update the # of checklists up or down based on the add or delete
             // openrmf.system.count.add -- increment the # of checklists in a system
-            // openrmf.system.count.delete -- decrement the # of checklists in a system
+            // openrmf.system.count.delete -- does a total document count to be safe in case of bulk delete operations
             Func<NatsMsg<byte[]>, Task> updateSystemChecklistCount = async message =>
             {
                 try {
@@ -123,7 +127,6 @@ namespace openrmf_msg_system
                     logger.Info("NATS Msg Checklists: {0}", message.Subject);
                     logger.Info("NATS Msg system data: {0}",GetMessageData(message));
                     
-                    SystemGroup sg;
                     // setup the MondoDB connection
                     Settings s = new Settings();
                     if (string.IsNullOrEmpty(Environment.GetEnvironmentVariable("DBTYPE")) || Environment.GetEnvironmentVariable("DBTYPE").ToLower() == "mongo") {
@@ -132,19 +135,9 @@ namespace openrmf_msg_system
                     }
                     // setup the database repo
                     SystemGroupRepository _systemGroupRepo = new SystemGroupRepository(s);
-                    sg = await _systemGroupRepo.GetSystemGroup(GetMessageData(message));
-
-                    if (sg != null) {
-                        if (message.Subject.EndsWith(".add")) {
-                            var result = await _systemGroupRepo.IncreaseSystemGroupCount(sg.InternalId.ToString());
-                        }
-                        else if (message.Subject.EndsWith(".delete")) {
-                            var myresult = await _systemGroupRepo.DecreaseSystemGroupCount(sg.InternalId.ToString());
-                        }
-                    } 
-                    else {
-                        logger.Warn("Warning: bad System Group ID when updating the checklist count {0}", GetMessageData(message));
-                    }
+                    await UpdateSystemChecklistCount(message, _systemGroupRepo, () => new ArtifactRepository(s), logger);
+                    _systemGroupRepo = null; // clean up the system group repository instance
+                    s = null; // clean up the settings instance
                 }
                 catch (Exception ex) {
                     // log it here
@@ -174,10 +167,13 @@ namespace openrmf_msg_system
                         sg.lastComplianceCheck = DateTime.Now;
                         // update the date and get back to work!
                         var result = await _systemGroupRepo.UpdateSystemGroup(GetMessageData(message),sg);
+                        sg = null; // clean up the system group instance
                     } 
                     else {
                         logger.Warn("Warning: bad System Group ID when updating the system group for Compliance Generation date {0}", GetMessageData(message));
                     }
+                    _systemGroupRepo = null; // clean up the system group repository instance
+                    s = null; // clean up the settings instance
                 }
                 catch (Exception ex) {
                     // log it here
@@ -216,6 +212,9 @@ namespace openrmf_msg_system
                         await c.PublishAsync(message.ReplyTo, Encoding.UTF8.GetBytes(Compression.CompressString(JsonConvert.SerializeObject(new SystemGroup()))));
                         await c.PingAsync(); // flush the line
                     }
+                    _systemGroupRepo = null; // clean up the system group repository instance
+                    sg = null; // clean up the system group instance
+                    s = null; // clean up the settings instance
                 }
                 catch (Exception ex) {
                     // log it here
@@ -250,6 +249,9 @@ namespace openrmf_msg_system
                     logger.Info("Sending back compressed Checklist Data");
                     await c.PublishAsync(message.ReplyTo, Encoding.UTF8.GetBytes(Compression.CompressString(msg)));
                     await c.PingAsync(); // flush the line
+                    _artifactRepo = null; // clean up the artifact repository instance
+                    art = null; // clean up the artifact instance
+                    s = null; // clean up the settings instance
                 }
                 catch (Exception ex) {
                     // log it here
@@ -285,6 +287,10 @@ namespace openrmf_msg_system
                     logger.Info("Sending back compressed Checklist Data");
                     await c.PublishAsync(message.ReplyTo, Encoding.UTF8.GetBytes(Compression.CompressString(msg)));
                     await c.PingAsync(); // flush the line
+                    
+                    _artifactRepo = null; // clean up the artifact repository instance
+                    s = null; // clean up the settings instance
+                    arts = null; // clean up the artifacts collection instance
                 }
                 catch (Exception ex) {
                     // log it here
@@ -322,6 +328,25 @@ namespace openrmf_msg_system
             }
         }
 
+        private static async Task UpdateSystemChecklistCount(
+            NatsMsg<byte[]> message, ISystemGroupRepository systemGroupRepo,
+            Func<IArtifactRepository> createArtifactRepo, Logger logger)
+        {
+            var systemGroupId = GetMessageData(message);
+            var sg = await systemGroupRepo.GetSystemGroup(systemGroupId);
+            if (sg == null) {
+                logger.Warn("Warning: bad System Group ID when updating the checklist count {0}", systemGroupId);
+            }
+            else if (message.Subject.EndsWith(".add")) {
+                await systemGroupRepo.IncreaseSystemGroupCount(sg.InternalId.ToString());
+            }
+            else if (message.Subject.EndsWith(".delete")) {
+                long totalCount = await createArtifactRepo().CountArtifacts(sg.InternalId.ToString());
+                sg.numberOfChecklists = Convert.ToInt32(totalCount);
+                await systemGroupRepo.UpdateSystemGroup(systemGroupId, sg);
+            }
+        }
+
         private static async Task SubscribeAsync(INatsClient client, string subject, Func<NatsMsg<byte[]>, Task> handler, CancellationToken cancellationToken)
         {
             LogManager.GetLogger("openrmf_msg_system").Info("Setting up NATS subscription: {0}", subject);
@@ -337,14 +362,6 @@ namespace openrmf_msg_system
         private static string GetMessageData(NatsMsg<byte[]> message)
         {
             return Encoding.UTF8.GetString(message.Data ?? Array.Empty<byte>());
-        }
-
-        private static ObjectId GetInternalId(string id)
-        {
-            ObjectId internalId;
-            if (!ObjectId.TryParse(id, out internalId))
-                internalId = ObjectId.Empty;
-            return internalId;
         }
     }
 }

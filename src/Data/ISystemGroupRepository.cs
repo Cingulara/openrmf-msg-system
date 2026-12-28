@@ -15,6 +15,5 @@ namespace openrmf_msg_system.Data {
         Task<bool> UpdateSystemGroup(string id, SystemGroup body);
 
         Task<bool> IncreaseSystemGroupCount(string id);
-        Task<bool> DecreaseSystemGroupCount(string id);
     }
 }
