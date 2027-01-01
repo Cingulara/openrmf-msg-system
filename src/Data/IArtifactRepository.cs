@@ -14,5 +14,6 @@ namespace openrmf_msg_system.Data {
         Task<IEnumerable<Artifact>> GetSystemArtifacts(string system);
 
         Task<bool> UpdateArtifact(string id, Artifact body);
+        Task<long> CountArtifacts(string system);
     }
 }
